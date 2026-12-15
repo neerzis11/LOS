@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shadow Map – non-line-of-sight zones</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+:root{--bg:#f3f5f2;--panel:#ffffff;--ink:#1d2a24;--muted:#5d6b64;--line:#d5dcd7;--accent:#0f6b57;--hidden:#c0392b;--seen:#2e8b57}
+@media (prefers-color-scheme:dark){:root{--bg:#161c19;--panel:#1f2824;--ink:#e6ede8;--muted:#9aa8a0;--line:#33413a;--accent:#4cc3a4;--hidden:#ff6b5a;--seen:#5fd08f}}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{font:14px/1.45 "Avenir Next","Segoe UI",system-ui,sans-serif;color:var(--ink);background:var(--bg);display:flex}
+aside{width:300px;flex:none;background:var(--panel);border-right:1px solid var(--line);padding:18px;overflow:auto;z-index:1000}
+h1{font:600 20px/1.2 Georgia,"Times New Roman",serif;margin:0 0 4px}
+p.sub{margin:0 0 16px;color:var(--muted)}
+label{display:block;margin:12px 0 2px;font-weight:600}
+label span{float:right;font-weight:400;color:var(--muted)}
+input[type=range]{width:100%;accent-color:var(--accent)}
+select,button{width:100%;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink);font:inherit}
+button{background:var(--accent);color:#fff;border:0;font-weight:600;cursor:pointer;margin-top:14px}
+button:disabled{opacity:.5;cursor:default}
+.chk{display:flex;gap:8px;align-items:center;font-weight:400;margin:10px 0 0}
+.chk input{accent-color:var(--accent)}
+#status{margin-top:14px;padding:10px;border-radius:6px;background:var(--bg);color:var(--muted);min-height:44px}
+#stats{margin-top:10px;font-weight:600}
+.key{display:flex;gap:14px;margin-top:14px;color:var(--muted)}
+.key i{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:5px;vertical-align:-1px}
+small{display:block;margin-top:16px;color:var(--muted)}
+#map{flex:1;min-width:0}
+@media (max-width:720px){body{flex-direction:column-reverse}aside{width:100%;height:46%;border-right:0;border-top:1px solid var(--line)}#map{height:54%;flex:none}}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+</style>
+</head>
+<body>
+<aside>
+  <h1>Shadow Map</h1>
+  <p class="sub">Click the map to drop a pin. Areas the pin can’t see are shaded.</p>
+
+  <label>Search radius <span id="vRadius"></span></label>
+  <input id="radius" type="range" min="1" max="30" step="1" value="8">
+
+  <label>Observer height <span id="vObs"></span></label>
+  <input id="obsH" type="range" min="0" max="100" step="1" value="2">
+
+  <label>Target height <span id="vTgt"></span></label>
+  <input id="tgtH" type="range" min="0" max="50" step="1" value="2">
+
+  <label>Direction rays <span id="vRays"></span></label>
+  <input id="rays" type="range" min="24" max="120" step="12" value="36">
+
+  <label>Samples per ray <span id="vSamp"></span></label>
+  <input id="samp" type="range" min="10" max="40" step="2" value="14">
+
+  <label class="chk"><input id="curv" type="checkbox" checked> Earth curvature and refraction</label>
+  <label class="chk"><input id="showSeen" type="checkbox"> Also shade visible area</label>
+
+  <label for="base">Basemap</label>
+  <select id="base">
+    <option value="topo">Topographic</option>
+    <option value="sat">Satellite</option>
+    <option value="osm">Streets</option>
+  </select>
+
+  <button id="go" disabled>Recalculate</button>
+  <div id="status">No pin yet.</div>
+  <div id="stats"></div>
+  <div class="key"><span><i style="background:var(--hidden)"></i>Hidden</span><span><i style="background:var(--seen)"></i>Visible</span></div>
+  <small>Uses ground elevation only (Open-Meteo, ~90 m resolution). Buildings and trees are not modelled. Drag the pin to move it.</small>
+</aside>
+<div id="map"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+const R_EARTH = 6371000, K_REFRACT = 0.13, BATCH = 100;
+const $ = id => document.getElementById(id);
+
+const map = L.map('map', {preferCanvas:true}).setView([32.95, 35.32], 11);
+const bases = {
+  topo: L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png', {maxZoom:17, attribution:'© OpenTopoMap, © OpenStreetMap'}),
+  sat:  L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {maxZoom:18, attribution:'Esri World Imagery'}),
+  osm:  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom:19, attribution:'© OpenStreetMap'})
+};
+let currentBase = bases.topo.addTo(map);
+$('base').onchange = e => { map.removeLayer(currentBase); currentBase = bases[e.target.value].addTo(map); };
+
+const shade = L.layerGroup().addTo(map);
+let pin = null, runId = 0;
+
+function bindLabels() {
+  const f = {radius:v=>v+' km', obsH:v=>v+' m', tgtH:v=>v+' m', rays:v=>v, samp:v=>v};
+  const ids = {radius:'vRadius', obsH:'vObs', tgtH:'vTgt', rays:'vRays', samp:'vSamp'};
+  for (const k in f) {
+    const upd = () => $(ids[k]).textContent = f[k]($(k).value);
+    $(k).addEventListener('input', upd); upd();
+  }
+}
+bindLabels();
+
+map.on('click', e => {
+  if (!pin) {
+    pin = L.marker(e.latlng, {draggable:true}).addTo(map);
+    pin.on('dragend', compute);
+  } else pin.setLatLng(e.latlng);
+  $('go').disabled = false;
+  compute();
+});
+$('go').onclick = compute;
+$('showSeen').onchange = compute;
+
+function dest(lat, lon, bearingDeg, dist) {
+  const φ1 = lat*Math.PI/180, λ1 = lon*Math.PI/180, θ = bearingDeg*Math.PI/180, δ = dist/R_EARTH;
+  const φ2 = Math.asin(Math.sin(φ1)*Math.cos(δ) + Math.cos(φ1)*Math.sin(δ)*Math.cos(θ));
+  const λ2 = λ1 + Math.atan2(Math.sin(θ)*Math.sin(δ)*Math.cos(φ1), Math.cos(δ) - Math.sin(φ1)*Math.sin(φ2));
+  return [φ2*180/Math.PI, ((λ2*180/Math.PI + 540) % 360) - 180];
+}
+
+const elevCache = new Map();
+const pkey = p => p[0].toFixed(5) + ',' + p[1].toFixed(5);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function fetchElev(points, runToken, onProgress, onWait) {
+  const missing = [], seen = new Set();
+  points.forEach(p => { const k = pkey(p); if (!elevCache.has(k) && !seen.has(k)) { seen.add(k); missing.push(p); } });
+  for (let i = 0; i < missing.length; i += BATCH) {
+    const chunk = missing.slice(i, i + BATCH);
+    const url = 'https://api.open-meteo.com/v1/elevation?latitude=' +
+      chunk.map(p => p[0].toFixed(5)).join(',') + '&longitude=' + chunk.map(p => p[1].toFixed(5)).join(',');
+    let data = null;
+    for (let attempt = 0; attempt < 4 && !data; attempt++) {
+      if (runToken !== runId) return null;
+      const res = await fetch(url);
+      if (res.ok) data = await res.json();
+      else if (res.status === 429) {
+        const wait = [20, 40, 65][attempt];
+        if (wait === undefined) break;
+        for (let s = wait; s > 0; s--) { if (runToken !== runId) return null; onWait(s); await sleep(1000); }
+      } else throw new Error('Elevation service returned ' + res.status);
+    }
+    if (!data) throw new Error('Elevation service is still rate-limiting. Lower rays/samples or the radius, wait a few minutes, and retry.');
+    chunk.forEach((p, k) => elevCache.set(pkey(p), data.elevation[k]));
+    onProgress(Math.min(1, (i + BATCH) / missing.length));
+    await sleep(500);
+  }
+  return points.map(p => elevCache.get(pkey(p)));
+}
+
+async function compute() {
+  if (!pin) return;
+  const token = ++runId;
+  const {lat, lng} = pin.getLatLng();
+  const radius = +$('radius').value * 1000, N = +$('rays').value, M = +$('samp').value;
+  const obsH = +$('obsH').value, tgtH = +$('tgtH').value, useCurv = $('curv').checked;
+  const step = radius / M;
+
+  const pts = [[lat, lng]];
+  for (let i = 0; i < N; i++) for (let j = 1; j <= M; j++) pts.push(dest(lat, lng, i * 360 / N, j * step));
+
+  $('status').textContent = 'Fetching elevation for ' + pts.length + ' points…';
+  $('go').disabled = true;
+  shade.clearLayers();
+  let elev;
+  try {
+    elev = await fetchElev(pts, token,
+      p => { if (token === runId) $('status').textContent = 'Fetching elevation… ' + Math.round(p * 100) + '%'; },
+      sec => { if (token === runId) $('status').textContent = 'Rate limit reached. Resuming in ' + sec + ' s…'; });
+  } catch (err) {
+    if (token === runId) { $('status').textContent = err.message; $('go').disabled = false; }
+    return;
+  }
+  if (token !== runId) return;
+
+  const eye = elev[0] + obsH, half = 180 / N;
+  const showSeen = $('showSeen').checked;
+  let hiddenCnt = 0, total = 0;
+
+  for (let i = 0; i < N; i++) {
+    let maxAng = -Infinity;
+    const vis = [];
+    for (let j = 1; j <= M; j++) {
+      const d = j * step, e = elev[1 + i * M + (j - 1)];
+      const drop = useCurv ? d * d / (2 * R_EARTH) * (1 - K_REFRACT) : 0;
+      const ground = (e - drop - eye) / d, top = (e + tgtH - drop - eye) / d;
+      vis.push(top >= maxAng);
+      if (ground > maxAng) maxAng = ground;
+    }
+    // merge runs of same visibility into wedge segments
+    let j = 0;
+    while (j < M) {
+      let k = j;
+      while (k + 1 < M && vis[k + 1] === vis[j]) k++;
+      const isVisible = vis[j];
+      total += k - j + 1;
+      if (!isVisible) hiddenCnt += k - j + 1;
+      if (!isVisible || showSeen) {
+        const d0 = Math.max(0, (j + 0.5 - 0.5) * step - (j === 0 ? 0 : step * 0.5)), d1 = Math.min(radius, (k + 1) * step - (k === M - 1 ? 0 : step * 0.5));
+        const b = i * 360 / N;
+        const poly = [dest(lat, lng, b - half, d0), dest(lat, lng, b - half, d1), dest(lat, lng, b + half, d1), dest(lat, lng, b + half, d0)];
+        const col = isVisible ? getCss('--seen') : getCss('--hidden');
+        L.polygon(poly, {stroke:false, fillColor:col, fillOpacity: isVisible ? 0.28 : 0.45, interactive:false}).addTo(shade);
+      }
+      j = k + 1;
+    }
+  }
+  L.circle([lat, lng], {radius, color:getCss('--accent'), weight:1, fill:false, dashArray:'4 6', interactive:false}).addTo(shade);
+  const pct = Math.round(hiddenCnt / total * 100);
+  $('status').textContent = 'Pin ground elevation: ' + Math.round(elev[0]) + ' m. Eye level: ' + Math.round(eye) + ' m.';
+  $('stats').textContent = pct + '% of the area is out of sight';
+  $('go').disabled = false;
+}
+function getCss(v) { return getComputedStyle(document.documentElement).getPropertyValue(v).trim(); }
+</script>
+</body>
+</html>
